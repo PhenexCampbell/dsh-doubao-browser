@@ -11,7 +11,7 @@
  *   GET  /plugins/dsh-doubao-browser/api/download?f=x&name=y  下载（attachment 头 + 可指定文件名）
  *   POST /plugins/dsh-doubao-browser/api/import     立刻并入「模型接口出图」历史
  */
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -19,13 +19,49 @@ import { randomUUID } from "node:crypto";
 import { createGalleryStore } from "./lib/gallery-store.mjs";
 import { importLegacyGallery, attachmentPath, hexOf } from "./lib/legacy-import.mjs";
 import { generateViaCdp } from "./lib/browser-gen.mjs";
-import { ensureBrowser, openVisible, touch, closeBrowser, lastUsed, startIdleCloser } from "./lib/browser-manager.mjs";
+import { ensureBrowser, openVisible, touch, closeBrowser, lastUsed, startIdleCloser, portProfile } from "./lib/browser-manager.mjs";
 
 export const name = "doubao-browser";
 export const inject = ["webServer"];
 
 const BASE = "/plugins/dsh-doubao-browser";
+/** 首次运行时的默认端口；之后以 accounts.json 为准（可在面板里增删）。 */
 const DEFAULT_PORTS = [9335, 9336];
+/** 运行期实时列表：空闲清理器直接迭代这个数组，增删账号后立刻生效。 */
+const activePorts = DEFAULT_PORTS.slice();
+
+const accountsFile = () => join(storeDir(), "accounts.json");
+function sanitizePorts(list) {
+  const out = [];
+  for (const v of Array.isArray(list) ? list : []) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= 9000 && n <= 65000 && out.indexOf(n) < 0) out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+async function readPorts() {
+  try {
+    const j = JSON.parse(await readFile(accountsFile(), "utf8"));
+    const ports = sanitizePorts(j && j.ports);
+    if (ports.length) return ports;
+  } catch { /* 首次运行没有文件 */ }
+  return DEFAULT_PORTS.slice();
+}
+async function writePorts(ports) {
+  await mkdir(storeDir(), { recursive: true });
+  await writeFile(accountsFile(), JSON.stringify({ ports: sanitizePorts(ports) }, null, 2), "utf8");
+}
+function syncActivePorts(ports) {
+  activePorts.length = 0;
+  for (const p of sanitizePorts(ports)) activePorts.push(p);
+}
+/** 找下一个空闲端口：从 9335 起取第一个没被占用的整数。 */
+function nextFreePort(ports) {
+  let p = 9335;
+  const set = new Set(ports);
+  while (set.has(p)) p += 1;
+  return p;
+}
 
 function homeDir() {
   const e = process.env.DSH_HOME;
@@ -112,9 +148,16 @@ export function apply(ctx) {
 
   // 空闲自动关闭：连续生图会不断 touch，不会误关；空闲超时后优雅关闭浏览器。
   ctx.effect(() => {
-    const timer = startIdleCloser({ ports: DEFAULT_PORTS, idleMs: IDLE_CLOSE_MS, log });
+    const timer = startIdleCloser({ ports: activePorts, idleMs: IDLE_CLOSE_MS, log });
     return () => clearInterval(timer);
   }, "doubao-browser: idle closer");
+
+  /* 启动时把 persisted 账号列表读进 activePorts（增删后同步写回） */
+  ctx.effect(() => {
+    let cancelled = false;
+    readPorts().then((ports) => { if (!cancelled) syncActivePorts(ports); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, "doubao-browser: load accounts");
 
   const route = (path, handler, label) => {
     const wrapped = async (req, res) => {
@@ -149,19 +192,60 @@ export function apply(ctx) {
     return sendJson(res, 200, Object.assign({ ok: Boolean(r && r.ok) }, r || {}));
   }, "gallery");
 
-  /* GET 账号端口可达性 */
+  /* 账号列表：GET 列出（含可达性）；POST op=add / op=remove 增删 */
   route(`${BASE}/api/accounts`, async (req, res) => {
-    if (req.method !== "GET") return sendJson(res, 405, { ok: false, reason: "method-not-allowed" });
-    const out = [];
-    for (const port of DEFAULT_PORTS) {
-      let reachable = false;
-      try {
-        const c = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
-        reachable = c.ok;
-      } catch { /* not reachable */ }
-      out.push({ port, label: `账号 ${port}`, reachable });
+    if (req.method === "GET") {
+      const ports = await readPorts();
+      const out = [];
+      for (const port of ports) {
+        let reachable = false;
+        try {
+          const c = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+          reachable = c.ok;
+        } catch { /* not reachable */ }
+        out.push({ port, label: `账号 ${port}`, reachable, profile: portProfile(port) });
+      }
+      return sendJson(res, 200, { ok: true, accounts: out });
     }
-    return sendJson(res, 200, { ok: true, accounts: out });
+    if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "method-not-allowed" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 10_000)); } catch { return sendJson(res, 400, { ok: false, reason: "invalid-json" }); }
+    const op = String((body && body.op) || "");
+    const ports = await readPorts();
+
+    if (op === "add") {
+      const p = body.port ? Number(body.port) : nextFreePort(ports);
+      if (!Number.isInteger(p) || p < 9000 || p > 65000) return sendJson(res, 200, { ok: false, reason: "bad-port" });
+      if (ports.indexOf(p) >= 0) return sendJson(res, 200, { ok: false, reason: "duplicate", message: `端口 ${p} 已经是账号了` });
+      ports.push(p);
+      await writePorts(ports);
+      syncActivePorts(ports);
+      log(`doubao-browser: 新增账号端口 ${p}（profile ${portProfile(p)}）`);
+      return sendJson(res, 200, { ok: true, port: p, profile: portProfile(p), ports: sanitizePorts(ports) });
+    }
+
+    if (op === "remove") {
+      const p = Number(body.port);
+      if (ports.length <= 1) return sendJson(res, 200, { ok: false, reason: "last-one", message: "至少要留一个账号" });
+      const i = ports.indexOf(p);
+      if (i < 0) return sendJson(res, 200, { ok: false, reason: "not-found", message: `列表里没有端口 ${p}` });
+      ports.splice(i, 1);
+      await writePorts(ports);
+      syncActivePorts(ports);
+      try { await closeBrowser(p); } catch { /* 没起就算了 */ }
+      let purged = false;
+      if (body.purge === true) {
+        const dir = portProfile(p);
+        // 只允许删 C:\tmp\doubao-cdp* 这一族，别误删别处
+        if (/^C:\\tmp\\doubao-cdp/i.test(dir)) {
+          try { await rm(dir, { recursive: true, force: true }); purged = true; } catch { purged = false; }
+        }
+      }
+      log(`doubao-browser: 删除账号端口 ${p}${purged ? "（profile 已删除）" : ""}`);
+      return sendJson(res, 200, { ok: true, ports: sanitizePorts(ports), purged });
+    }
+
+    return sendJson(res, 400, { ok: false, reason: "unknown-op" });
   }, "accounts");
 
   /* POST 重新登录：拉起可见浏览器，用户扫码登录 */

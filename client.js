@@ -7,6 +7,25 @@ window.__ModuleLoader__.load({
     const useEffect = React.useEffect;
     const useCallback = React.useCallback;
     const BASE = '/plugins/dsh-doubao-browser';
+    /* 账号端口列表存在浏览器 localStorage，加/删立刻生效，不需要重启 DSH。
+       宿主侧的 storages/dsh-doubao-browser/accounts.json 只在下次启动时作为初值。 */
+    const PORTS_KEY = 'dbb.ports';
+    function readLocalPorts() {
+      try {
+        const raw = window.localStorage && window.localStorage.getItem(PORTS_KEY);
+        if (raw) {
+          const arr = JSON.parse(raw);
+          const out = [];
+          for (const v of Array.isArray(arr) ? arr : []) {
+            const n = Number(v);
+            if (Number.isInteger(n) && n >= 9000 && n <= 65000 && out.indexOf(n) < 0) out.push(n);
+          }
+          if (out.length) return out.sort((a, b) => a - b);
+        }
+      } catch { /* ignore */ }
+      return [9335, 9336];
+    }
+    function writeLocalPorts(ports) { try { window.localStorage.setItem(PORTS_KEY, JSON.stringify(ports)); } catch { /* ignore */ } }
 
     const css = {
       page: { padding: '18px 20px 28px', color: 'var(--dsw-alias-label-primary)', fontSize: 13, maxWidth: 1080, margin: '0 auto', width: '100%', boxSizing: 'border-box' },
@@ -26,6 +45,8 @@ window.__ModuleLoader__.load({
       status: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', minHeight: 18, margin: '2px 0 12px' },
       acctWrap: { margin: '6px 0 16px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 12, overflow: 'hidden' },
       acctRow: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderTop: '1px solid var(--dsw-alias-border-l1)', flexWrap: 'wrap' },
+      acctOn: { background: 'rgba(24,144,255,0.09)' },
+      badge: { fontSize: 11, color: '#1890ff', border: '1px solid rgba(24,144,255,0.45)', borderRadius: 6, padding: '0 6px', lineHeight: '18px', whiteSpace: 'nowrap' },
       dot: (on) => ({ width: 8, height: 8, borderRadius: 4, background: on ? '#22c55e' : '#9ca3af', display: 'inline-block', marginRight: 6 }),
       acctName: { fontWeight: 600, minWidth: 90 },
       small: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 },
@@ -58,7 +79,16 @@ window.__ModuleLoader__.load({
       const [items, setItems] = useState([]);
       const [accounts, setAccounts] = useState([]);
       const [browsers, setBrowsers] = useState([]);
-      const [port, setPort] = useState(9335);
+      /* 上次选的账号记在 localStorage，刷新后不再永远回到第一个 */
+      const [port, setPort] = useState(() => { try { const v = Number(window.localStorage.getItem('dbb.port')); return v > 0 ? v : 9335; } catch { return 9335; } });
+      const pickPort = useCallback((p) => {
+        setPort(p);
+        try { window.localStorage.setItem('dbb.port', String(p)); } catch { /* ignore */ }
+        /* 顺手把这个选择同步给「角色生成器」(127.0.0.1:3211)，让它出图也用同一个号；它没开就算了 */
+        try { fetch('http://127.0.0.1:3211/api/doubao-port', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ port: p }) }).catch(() => {}); } catch { /* ignore */ }
+      }, []);
+      /* 账号列表（端口）—— 面板上可自增自删，存 localStorage */
+      const [portList, setPortList] = useState(readLocalPorts);
       const [prompt, setPrompt] = useState('');
       const [busy, setBusy] = useState('');
       const [msg, setMsg] = useState('');
@@ -74,17 +104,65 @@ window.__ModuleLoader__.load({
       const tk = dayKey(Date.now());
       const total = items.length;
       const today = items.filter((it) => dayKey(it.createdAt) === tk).length;
-      const acctStat = (label) => { const l = items.filter((it) => it.account === label); return { total: l.length, today: l.filter((it) => dayKey(it.createdAt) === tk).length }; };
+      /* 画廊里 account 存的是「端口 9335」，界面标签是「账号 9335」——两种都认，否则统计恒为 0 */
+      const acctStat = (label, p) => { const keys = [label, `端口 ${p}`, `账号 ${p}`]; const l = items.filter((it) => keys.indexOf(it.account) >= 0); return { total: l.length, today: l.filter((it) => dayKey(it.createdAt) === tk).length }; };
       const lastUsedOf = (p) => { const b = browsers.find((x) => x.port === p); return b ? b.lastUsedAt : 0; };
       const reachableOf = (p) => { const a = accounts.find((x) => x.port === p); const b = browsers.find((x) => x.port === p); return (a && a.reachable) || (b && b.reachable) || false; };
+
+      /* 当前选的号掉线时自动挪到还活着的那个（只在有账号状态后跑） */
+      useEffect(() => {
+        if (!accounts.length && !browsers.length) return;
+        if (reachableOf(port)) return;
+        const alt = accounts.find((a) => a.port !== port && reachableOf(a.port));
+        if (alt) pickPort(alt.port);
+      }, [accounts, browsers]); // eslint-disable-line react-hooks/exhaustive-deps
+
+      /* 手动切换账号：点一下就定住（写 localStorage），刷新也不丢 */
+      const onPick = useCallback((p, label) => { pickPort(p); setMsg(`已切换到「${label}」，下次生成就用这个号`); }, [pickPort]);
+
+      /* 新增账号：拿一个空闲端口加进列表（存 localStorage），再拉起浏览器扫码登录 */
+      const onAddAcct = useCallback(() => {
+        const cur = portList || [];
+        let p = 9335;
+        const used = new Set(cur);
+        while (used.has(p)) p += 1;
+        const nx = cur.concat([p]).sort((a, b) => a - b);
+        setPortList(nx);
+        writeLocalPorts(nx);
+        setBusy('add');
+        setMsg(`已新增账号 ${p}，正在弹出浏览器，扫二维码登录豆包即可`);
+        fetch(`${BASE}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ port: p }) })
+          .then((r) => r.json()).then((k) => { if (!k || !k.ok) setMsg(`账号 ${p} 已加入列表，但浏览器没弹出来：${(k && k.message) || ''}，可点该行的「重新登录」重试`); })
+          .catch((e) => setMsg(`账号 ${p} 已加入列表，但弹浏览器失败：${e && e.message ? e.message : e}`))
+          .finally(() => setBusy(''));
+      }, [portList]);
+
+      /* 删除账号：只从列表移除，浏览器 profile 目录保留（登录态还在，加回来能直接用） */
+      const onRemoveAcct = useCallback((p, label) => {
+        const cur = portList || [];
+        if (cur.length <= 1) { setMsg('至少要留一个账号'); return; }
+        if (!window.confirm(`确定从列表删除「${label}」？\n\n只移除这个账号，浏览器 profile 目录会保留；以后再加回来，登录态还在。`)) return;
+        const nx = cur.filter((x) => x !== p);
+        setPortList(nx);
+        writeLocalPorts(nx);
+        setMsg(`已从列表删除「${label}」`);
+        if (port === p && nx.length) pickPort(nx[0]);
+      }, [portList, port, pickPort]);
 
       const onGenerate = useCallback(() => {
         const p = prompt.trim(); if (!p || busy) return;
         setBusy('gen'); setMsg('生成中…（真实浏览器出图，约 20–60 秒）');
         fetch(`${BASE}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: p, port }) })
-          .then((r) => r.json()).then((j) => { if (j && j.ok) { setMsg('已出图 ✓'); setPrompt(''); load(); } else setMsg(`失败：${(j && (j.message || j.reason)) || '未知'}`); })
+          .then((r) => r.json()).then((j) => {
+            if (j && j.ok) { setMsg('已出图 ✓'); setPrompt(''); load(); return; }
+            const why = String((j && (j.message || j.reason)) || '未知');
+            const limited = /上限|限额|额度|次数.{0,6}(用完|已达|不足)|今日.{0,8}(上限|用完)/.test(why);
+            const alt = accounts.find((a) => a.port !== port);
+            if (limited && alt) { pickPort(alt.port); setMsg(`失败：${why}　→ 这个号额度用完了，已自动切到「${alt.label}」，再点一次「生成」即可`); return; }
+            setMsg(`失败：${why}`);
+          })
           .catch((e) => setMsg(`失败：${e && e.message ? e.message : e}`)).finally(() => setBusy(''));
-      }, [prompt, port, busy, load]);
+      }, [prompt, port, busy, load, accounts, pickPort]);
 
       const onLogin = useCallback((p) => {
         setBusy('login' + p); setMsg(`正在为端口 ${p} 打开浏览器…`);
@@ -142,7 +220,7 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKey);
       }, [view, closeView, stepView]);
 
-      const list = accounts.length ? accounts : [{ port: 9335, label: '账号 9335', reachable: false }, { port: 9336, label: '账号 9336', reachable: false }];
+      const list = (portList || []).map((p) => ({ port: p, label: `账号 ${p}`, reachable: !!reachableOf(p) }));
 
       return h('div', { style: css.page },
         h('div', { style: css.header },
@@ -157,25 +235,36 @@ window.__ModuleLoader__.load({
         ),
         h('div', { style: css.form },
           h('input', { style: css.input, placeholder: '输入提示词，例如：一只橘猫坐在窗台上晒太阳，水彩风格', value: prompt, disabled: !!busy, onChange: (e) => setPrompt(e.target.value), onKeyDown: (e) => { if (e.key === 'Enter') onGenerate(); } }),
-          h('select', { style: css.select, value: port, disabled: !!busy, onChange: (e) => setPort(Number(e.target.value)) }, list.map((a) => h('option', { key: a.port, value: a.port }, `${a.label}${reachableOf(a.port) ? '' : '（未连）'}`))),
+          h('select', { style: css.select, value: port, disabled: !!busy, onChange: (e) => pickPort(Number(e.target.value)) }, list.map((a) => h('option', { key: a.port, value: a.port }, `${a.label}${reachableOf(a.port) ? '' : '（未连）'}`))),
+          h('button', { style: css.btnSm(!!busy || list.length < 2), disabled: !!busy || list.length < 2, title: '手动切换到下一个账号（记住选择）', onClick: () => { const i = list.findIndex((a) => a.port === port); const nx = list[(i + 1) % list.length] || list[0]; if (nx) onPick(nx.port, nx.label); } }, '⇄ 换号'),
           h('button', { style: css.btn(true, !!busy), disabled: !!busy, onClick: onGenerate }, busy === 'gen' ? '生成中…' : '生成'),
         ),
         h('div', { style: css.status }, msg),
 
         h('div', { style: css.acctWrap }, list.map((a) => {
-          const st = acctStat(a.label); const on = reachableOf(a.port); const lu = lastUsedOf(a.port);
-          return h('div', { key: a.port, style: css.acctRow },
+          const st = acctStat(a.label, a.port); const on = reachableOf(a.port); const lu = lastUsedOf(a.port); const cur = a.port === port;
+          return h('div', { key: a.port, style: cur ? Object.assign({}, css.acctRow, css.acctOn) : css.acctRow },
             h('span', { style: css.acctName }, a.label),
+            cur ? h('span', { style: css.badge }, '当前使用') : null,
             h('span', { style: css.small }, h('span', { style: css.dot(on) }), on ? '在线' : '未连'),
             h('span', { style: css.small }, `今日 ${st.today}`),
             h('span', { style: css.small }, `累计 ${st.total}`),
             h('span', { style: css.small }, `最后使用 ${fmtTime(lu)}`),
             h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+              h('button', { style: css.btnSm(!!busy || cur), disabled: !!busy || cur, title: '把出图账号切换到这个号（刷新后仍然记得）', onClick: () => onPick(a.port, a.label) }, cur ? '正在用' : '切换到这个号'),
               h('button', { style: css.btnSm(!!busy), disabled: !!busy, title: '拉起浏览器扫码登录（该账号 profile）', onClick: () => onLogin(a.port) }, busy === 'login' + a.port ? '打开中…' : '重新登录'),
               h('button', { style: css.btnSm(!!busy), disabled: !!busy, title: '打开浏览器自动发起请求，你完成人机校验后继续出图', onClick: () => onVerify(a.port) }, busy === 'verify' + a.port ? '等待校验…' : '人工校验'),
+              h('button', { style: css.btnSm(!!busy), disabled: !!busy, title: '从这个列表移除该账号（浏览器 profile 目录保留）', onClick: () => onRemoveAcct(a.port, a.label) }, busy === 'rm' + a.port ? '删除中…' : '删除'),
             ),
           );
-        })),
+        }).concat([
+          h('div', { key: '__add', style: Object.assign({}, css.acctRow, { alignItems: 'center' }) },
+            h('span', { style: css.small }, '还要更多豆包号？加一个端口，用另一个号扫码登录就行。'),
+            h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+              h('button', { style: css.btnSm(!!busy), disabled: !!busy, title: '用一个新的浏览器 profile 端口新增账号', onClick: onAddAcct }, busy === 'add' ? '新增中…' : '+ 新增账号'),
+            ),
+          ),
+        ])),
 
         items.length === 0
           ? h('div', { style: css.empty }, '还没有绘图记录。生成后会自动记进画廊。')
