@@ -1,0 +1,5 @@
+# dsh-doubao-browser bundle patch
+# 声明本插件为一个 Cordis 插件条目（Host 半 + Web Client 半）。
+- insert:
+    - id: doubao-browser
+      name: 'dsh-doubao-browser'

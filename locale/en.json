@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Doubao browser image",
+    "description": "Generates images through a real signed-in Doubao browser page over CDP (multi-account by profile + port), and keeps a drawing-history gallery (image, prompt, time, account).",
+    "detail": "docs/DETAIL.md"
+  }
+}

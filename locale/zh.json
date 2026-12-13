@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "豆包浏览器生图",
+    "description": "用真实登录的豆包网页通过 CDP 驱动出图（每个账号一个 profile + 端口，可多号并行），并内置绘图历史画廊（图片 / 提示词 / 时间 / 账号）。",
+    "detail": "docs/DETAIL.md"
+  }
+}
