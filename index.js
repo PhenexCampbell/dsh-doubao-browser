@@ -304,6 +304,7 @@ export function apply(ctx) {
     if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
       return sendJson(res, 415, { ok: false, reason: "json-required" });
     }
+    const t0 = Date.now();
     let body;
     try { body = JSON.parse(await readBody(req, 300_000)); } catch { return sendJson(res, 400, { ok: false, reason: "invalid-json" }); }
     const prompt = String((body && body.prompt) || "").trim();
@@ -341,7 +342,7 @@ export function apply(ctx) {
       createdAt: Date.now(),
     };
     await gallery.upsert(item);
-    return sendJson(res, 200, { ok: true, item });
+    return sendJson(res, 200, { ok: true, item, timing: { total: Date.now() - t0 } });
   }, "generate");
 
   /* GET 取图（?h= 附件库 / ?f= 本地 images） */
