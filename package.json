@@ -1,6 +1,6 @@
 {
   "name": "dsh-doubao-browser",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "豆包浏览器生图：真浏览器 CDP 驱动出图（多账号 profile/端口池）+ 内置绘图历史画廊",
   "type": "module",
