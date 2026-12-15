@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const useState = React.useState;
     const useEffect = React.useEffect;
     const useCallback = React.useCallback;
+    const useRef = React.useRef;
     const BASE = '/plugins/dsh-doubao-browser';
     /* 账号端口列表存在浏览器 localStorage，加/删立刻生效，不需要重启 DSH。
        宿主侧的 storages/dsh-doubao-browser/accounts.json 只在下次启动时作为初值。 */
@@ -43,6 +44,8 @@ window.__ModuleLoader__.load({
       btn: (primary, disabled) => ({ height: 34, padding: '0 16px', borderRadius: 8, cursor: disabled ? 'default' : 'pointer', fontSize: 13, border: primary ? 'none' : '1px solid var(--dsw-alias-border-l2)', background: primary ? '#1890ff' : 'transparent', color: primary ? '#fff' : 'var(--dsw-alias-label-primary)', opacity: disabled ? 0.6 : 1 }),
       btnSm: (disabled) => ({ height: 28, padding: '0 10px', borderRadius: 7, cursor: disabled ? 'default' : 'pointer', fontSize: 12, border: '1px solid var(--dsw-alias-border-l2)', background: 'transparent', color: 'var(--dsw-alias-label-primary)', opacity: disabled ? 0.6 : 1 }),
       status: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', minHeight: 18, margin: '2px 0 12px' },
+      statusTone: (tone) => ({ fontSize: 12, minHeight: 18, margin: '2px 0 12px', fontWeight: tone === 'ok' || tone === 'err' ? 600 : 400, color: tone === 'err' ? '#e5484d' : tone === 'ok' ? '#1a9d5a' : 'var(--dsw-alias-label-secondary)' }),
+      toast: (tone) => ({ position: 'fixed', left: '50%', bottom: 26, transform: 'translateX(-50%)', zIndex: 9998, maxWidth: 'min(660px, 86vw)', padding: '10px 20px', borderRadius: 999, fontSize: 13, lineHeight: 1.5, fontWeight: 600, textAlign: 'center', whiteSpace: 'pre-wrap', pointerEvents: 'none', color: '#fff', background: tone === 'err' ? '#c93a3f' : tone === 'ok' ? '#17855a' : '#33343a', boxShadow: '0 10px 34px rgba(0,0,0,0.4)' }),
       acctWrap: { margin: '6px 0 16px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 12, overflow: 'hidden' },
       acctRow: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', borderTop: '1px solid var(--dsw-alias-border-l1)', flexWrap: 'wrap' },
       acctOn: { background: 'rgba(24,144,255,0.09)' },
@@ -92,6 +95,16 @@ window.__ModuleLoader__.load({
       const [prompt, setPrompt] = useState('');
       const [busy, setBusy] = useState('');
       const [msg, setMsg] = useState('');
+      const [tone, setTone] = useState('');
+      const [toast, setToast] = useState(null);
+      const toastTimer = useRef(0);
+      const showToast = useCallback((text, tk) => {
+        setToast({ text, tone: tk || '' });
+        try { clearTimeout(toastTimer.current); } catch { /* ignore */ }
+        toastTimer.current = setTimeout(() => setToast(null), tk === 'err' ? 7000 : 3500);
+      }, []);
+      useEffect(() => () => { try { clearTimeout(toastTimer.current); } catch { /* ignore */ } }, []);
+      const el = (t0) => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
       const [view, setView] = useState(null); // 大图预览的下标，null = 关闭
 
       const load = useCallback(() => {
@@ -151,18 +164,27 @@ window.__ModuleLoader__.load({
 
       const onGenerate = useCallback(() => {
         const p = prompt.trim(); if (!p || busy) return;
-        setBusy('gen'); setMsg('生成中…（真实浏览器出图，约 20–60 秒）');
+        const t0 = Date.now();
+        setBusy('gen'); setTone(''); setMsg('生成中…（真实浏览器出图，约 20–60 秒）');
         fetch(`${BASE}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: p, port }) })
           .then((r) => r.json()).then((j) => {
-            if (j && j.ok) { setMsg('已出图 ✓'); setPrompt(''); load(); return; }
+            if (j && j.ok) {
+              const it = j.item || {}; const tp = j.timing || {};
+              const parts = [`${tp.total != null ? (tp.total / 1000).toFixed(1) : el(t0)}s`];
+              if (it.width && it.height) parts.push(`${it.width}×${it.height}`);
+              if (it.account) parts.push(it.account);
+              const t = `已出图 ✓ 用时 ${parts.join(' · ')}`;
+              setTone('ok'); setMsg(t); showToast(t, 'ok'); setPrompt(''); load(); return;
+            }
             const why = String((j && (j.message || j.reason)) || '未知');
             const limited = /上限|限额|额度|次数.{0,6}(用完|已达|不足)|今日.{0,8}(上限|用完)/.test(why);
             const alt = accounts.find((a) => a.port !== port);
-            if (limited && alt) { pickPort(alt.port); setMsg(`失败：${why}　→ 这个号额度用完了，已自动切到「${alt.label}」，再点一次「生成」即可`); return; }
-            setMsg(`失败：${why}`);
+            if (limited && alt) { pickPort(alt.port); const t = `失败：${why}　→ 这个号额度用完了，已自动切到「${alt.label}」，再点一次「生成」即可`; setTone('err'); setMsg(t); showToast(t, 'err'); return; }
+            const t = `失败（${el(t0)}）：${why}`;
+            setTone('err'); setMsg(t); showToast(t, 'err');
           })
-          .catch((e) => setMsg(`失败：${e && e.message ? e.message : e}`)).finally(() => setBusy(''));
-      }, [prompt, port, busy, load, accounts, pickPort]);
+          .catch((e) => { const t = `失败（${el(t0)}）：${e && e.message ? e.message : e}`; setTone('err'); setMsg(t); showToast(t, 'err'); }).finally(() => setBusy(''));
+      }, [prompt, port, busy, load, accounts, pickPort, showToast]);
 
       const onLogin = useCallback((p) => {
         setBusy('login' + p); setMsg(`正在为端口 ${p} 打开浏览器…`);
@@ -172,11 +194,12 @@ window.__ModuleLoader__.load({
       }, []);
 
       const onVerify = useCallback((p) => {
-        setBusy('verify' + p); setMsg(`已为端口 ${p} 打开浏览器并自动发起请求，请在弹出的窗口里完成人机校验…`);
+        const t0 = Date.now();
+        setBusy('verify' + p); setTone(''); setMsg(`已为端口 ${p} 打开浏览器并自动发起请求，请在弹出的窗口里完成人机校验…`);
         fetch(`${BASE}/api/verify`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ port: p, prompt: prompt.trim() || undefined }) })
-          .then((r) => r.json()).then((j) => { if (j && j.ok) { setMsg('校验通过并已出图 ✓'); setPrompt(''); load(); } else setMsg(`未完成：${(j && (j.message || j.reason)) || ''}`); })
-          .catch((e) => setMsg(`失败：${e && e.message ? e.message : e}`)).finally(() => setBusy(''));
-      }, [prompt, load]);
+          .then((r) => r.json()).then((j) => { if (j && j.ok) { const t = `校验通过并已出图 ✓ 用时 ${el(t0)}`; setTone('ok'); setMsg(t); showToast(t, 'ok'); setPrompt(''); load(); } else { const t = `未完成（${el(t0)}）：${(j && (j.message || j.reason)) || ''}`; setTone('err'); setMsg(t); showToast(t, 'err'); } })
+          .catch((e) => { const t = `失败（${el(t0)}）：${e && e.message ? e.message : e}`; setTone('err'); setMsg(t); showToast(t, 'err'); }).finally(() => setBusy(''));
+      }, [prompt, load, showToast]);
 
       const onDelete = useCallback((id) => {
         fetch(`${BASE}/api/gallery`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'remove', id }) }).then(() => load()).catch(() => {});
@@ -239,7 +262,8 @@ window.__ModuleLoader__.load({
           h('button', { style: css.btnSm(!!busy || list.length < 2), disabled: !!busy || list.length < 2, title: '手动切换到下一个账号（记住选择）', onClick: () => { const i = list.findIndex((a) => a.port === port); const nx = list[(i + 1) % list.length] || list[0]; if (nx) onPick(nx.port, nx.label); } }, '⇄ 换号'),
           h('button', { style: css.btn(true, !!busy), disabled: !!busy, onClick: onGenerate }, busy === 'gen' ? '生成中…' : '生成'),
         ),
-        h('div', { style: css.status }, msg),
+        h('div', { style: css.statusTone(tone) }, msg),
+        toast ? h('div', { style: css.toast(toast.tone) }, toast.text) : null,
 
         h('div', { style: css.acctWrap }, list.map((a) => {
           const st = acctStat(a.label, a.port); const on = reachableOf(a.port); const lu = lastUsedOf(a.port); const cur = a.port === port;
